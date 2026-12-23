@@ -31,7 +31,7 @@ class BrevilleApiClient:
     def __init__(
         self,
         get_id_token: Callable[[], Awaitable[str]],
-        refresh_token_callback: Callable[[], Awaitable[None]] | None = None,
+        refresh_token_callback: Callable[[], Awaitable[object]] | None = None,
         app: str | None = DEFAULT_APP,
         http_client: httpx.AsyncClient | None = None,
     ):

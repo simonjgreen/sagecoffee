@@ -3,11 +3,14 @@
 import asyncio
 import json
 import random
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from typing import Any
 
+import httpx
 import websockets
 from websockets.asyncio.client import ClientConnection
+from websockets.exceptions import InvalidHandshake, InvalidStatus
 
 from sagecoffee.logging import get_logger, redact_dict
 from sagecoffee.models import (
@@ -33,6 +36,17 @@ RECONNECT_MAX_DELAY = 30  # seconds
 RECONNECT_JITTER = 0.5  # fraction of delay to add as jitter
 
 
+class StreamAuthenticationError(ValueError):
+    """The state stream cannot recover without valid credentials."""
+
+
+class _SubscriptionRejectedError(Exception):
+    """The server rejected the handshake or a subscription."""
+
+
+SubscriptionLoader = Callable[[], Awaitable[list[tuple[str, str, str]]]]
+
+
 class BrevilleWsClient:
     """
     WebSocket client for streaming appliance state updates.
@@ -43,11 +57,12 @@ class BrevilleWsClient:
     def __init__(
         self,
         get_id_token: Callable[[], Awaitable[str]],
-        refresh_token_callback: Callable[[], Awaitable[None]] | None = None,
+        refresh_token_callback: Callable[[], Awaitable[object]] | None = None,
         on_state: Callable[[DeviceState], None] | None = None,
         on_raw_message: Callable[[dict[str, Any]], None] | None = None,
-        ping_interval: int = PING_INTERVAL,
+        ping_interval: float = PING_INTERVAL,
         ssl_context: Any | None = None,
+        on_connection_change: Callable[[bool], None] | None = None,
     ):
         """
         Initialize the WebSocket client.
@@ -59,6 +74,7 @@ class BrevilleWsClient:
             on_raw_message: Callback for all messages
             ping_interval: Seconds between ping messages
             ssl_context: Optional pre-configured SSL context
+            on_connection_change: Synchronous observer of stream connection changes
         """
         self._get_id_token = get_id_token
         self._refresh_callback = refresh_token_callback
@@ -66,6 +82,11 @@ class BrevilleWsClient:
         self._on_raw_message = on_raw_message
         self._ping_interval = ping_interval
         self._ssl_context = ssl_context
+        self._on_connection_change = on_connection_change
+        self._connected: bool | None = None
+        self._load_subscriptions: SubscriptionLoader | None = None
+        self._rejected = False
+        self._stop = asyncio.Event()
 
         self._ws: ClientConnection | None = None
         self._running = False
@@ -83,7 +104,24 @@ class BrevilleWsClient:
     @property
     def is_connected(self) -> bool:
         """Check if WebSocket is connected."""
-        return self._ws is not None and self._ws.state.name == "OPEN"
+        return bool(self._connected and self._ws and self._ws.state.name == "OPEN")
+
+    def _set_connected(self, connected: bool) -> None:
+        """Notify once per transition, including the first unsuccessful attempt."""
+        if self._connected == connected:
+            return
+        self._connected = connected
+        if self._on_connection_change:
+            try:
+                self._on_connection_change(connected)
+            except Exception:
+                logger.exception("Connection observer failed")
+
+    def set_subscription_loader(self, loader: SubscriptionLoader) -> None:
+        """Load registrations on first connect and reuse them during recovery."""
+        if self._running or self._ws:
+            raise RuntimeError("A state stream is already open")
+        self._load_subscriptions = loader
 
     def get_last_state(self, serial: str | None = None) -> DeviceState | None:
         """
@@ -108,33 +146,49 @@ class BrevilleWsClient:
         return dict(self._state_cache)
 
     async def _connect(self) -> None:
-        """Establish WebSocket connection."""
-        # Close any existing connection to prevent resource leaks
-        await self._close_ws()
+        """Open the socket and send all registrations before reporting success."""
+        if self._load_subscriptions:
+            subscriptions = await self._load_subscriptions()
+            if self._stop.is_set():
+                return
+            self._appliances = subscriptions
+            self._load_subscriptions = None
 
-        id_token = await self._get_id_token()
+        try:
+            id_token = await self._get_id_token()
+        except ValueError as exc:
+            raise StreamAuthenticationError("No usable ID token") from exc
 
-        headers = {
-            "sf-id-token": id_token,
-            "Origin": WS_ORIGIN,
-        }
-
-        logger.debug("Connecting to WebSocket")
-        # Use provided SSL context or let websockets handle it
-        connect_kwargs = {
-            "additional_headers": headers,
-            "ping_interval": None,  # We handle our own pings
-            "ping_timeout": None,
-            "max_queue": 16,  # Bound internal message buffer to prevent unbounded growth
-        }
+        if self._stop.is_set():
+            return
+        options: dict[str, Any] = {}
         if self._ssl_context is not None:
-            connect_kwargs["ssl"] = self._ssl_context
+            options["ssl"] = self._ssl_context
+        try:
+            # Protocol pings detect a broken transport even when appliances
+            # are asleep. The application's JSON ping is a separate keepalive.
+            self._ws = await websockets.connect(
+                WS_URL,
+                additional_headers={"sf-id-token": id_token, "Origin": WS_ORIGIN},
+                ping_interval=self._ping_interval,
+                ping_timeout=PING_TIMEOUT,
+                max_queue=16,
+                **options,
+            )
+        except InvalidStatus as exc:
+            if exc.response.status_code in (401, 403):
+                raise _SubscriptionRejectedError from exc
+            raise
 
-        self._ws = await websockets.connect(WS_URL, **connect_kwargs)
-        logger.debug("WebSocket connected")
-
-        # Reset reconnect delay on successful connect
+        if self._stop.is_set():
+            await self._close_ws()
+            return
+        for serial, app, model in self._appliances:
+            await self.add_appliance(serial, app, model)
+            if self._stop.is_set():
+                return
         self._reconnect_delay = RECONNECT_BASE_DELAY
+        self._set_connected(True)
 
     async def add_appliance(
         self,
@@ -160,7 +214,7 @@ class BrevilleWsClient:
             return
 
         message = AddApplianceMessage(
-            serial_number=serial,
+            serialNumber=serial,
             app=app,
             model=model,
         )
@@ -189,7 +243,9 @@ class BrevilleWsClient:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.warning("Ping error: %s", e)
+                logger.warning("Ping error: %s", type(e).__name__)
+                await self._close_ws()
+                return
 
     def _handle_message(self, data: dict[str, Any]) -> None:
         """
@@ -211,7 +267,11 @@ class BrevilleWsClient:
         if message_type == "stateReport":
             try:
                 report = StateReport.model_validate(data)
+                if not report.serial_number or not isinstance(report.data.get("reported"), dict):
+                    logger.warning("Ignoring stateReport without a serial or reported object")
+                    return
                 state = DeviceState.from_state_report(report)
+                self._rejected = False
 
                 # Update cache
                 self._state_cache[report.serial_number] = state
@@ -227,12 +287,12 @@ class BrevilleWsClient:
                     self._on_state(state)
 
             except Exception as e:
-                logger.warning("Failed to parse stateReport: %s", e)
+                logger.warning("Failed to parse stateReport: %s", type(e).__name__)
             return
 
         # Check for forbidden/error messages
         if data.get("message") == "Forbidden":
-            logger.warning("Received Forbidden message, re-registering appliances")
+            logger.warning("Server rejected the stream subscription")
             # Will be handled by the listen loop
             return
 
@@ -248,86 +308,101 @@ class BrevilleWsClient:
         if not self._ws:
             return
 
+        async for message in self._ws:
+            try:
+                data = json.loads(message)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                logger.warning("Ignoring invalid JSON message")
+                continue
+            if not isinstance(data, dict):
+                continue
+            self._handle_message(data)
+            if data.get("message") == "Forbidden":
+                raise _SubscriptionRejectedError
+            yield data
+
+    def _check_auth(self, exc: Exception, *, retry: bool) -> None:
+        """Allow one token refresh after a rejected handshake or subscription."""
+        if isinstance(exc, _SubscriptionRejectedError):
+            if not retry or self._rejected or not self._refresh_callback:
+                raise StreamAuthenticationError("Stream rejected the ID token") from exc
+            self._rejected = True
+        if isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code
+            if status in (401, 403) or (status == 400 and exc.request.url.path == "/oauth/token"):
+                raise StreamAuthenticationError("Stream token request rejected") from exc
+
+    def _retryable(self, exc: Exception, *, retry: bool = True) -> bool:
+        """Raise on rejected credentials and retry only transient failures."""
+        self._check_auth(exc, retry=retry)
+        if not retry:
+            return False
+        if isinstance(exc, _SubscriptionRejectedError):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code
+            return status in (408, 429) or status >= 500
+        if isinstance(exc, InvalidStatus):
+            return exc.response.status_code in (408, 429) or exc.response.status_code >= 500
+        if isinstance(exc, InvalidHandshake):
+            return isinstance(exc.__cause__, EOFError)
+        return isinstance(exc, (OSError, httpx.TransportError, websockets.ConnectionClosed))
+
+    async def _wait_before_retry(self, delay: float) -> None:
+        """Allow disconnect() to interrupt even a long backoff promptly."""
         try:
-            async for message in self._ws:
-                if isinstance(message, bytes):
-                    message = message.decode("utf-8")
-
-                try:
-                    data = json.loads(message)
-                    self._handle_message(data)
-                    yield data
-                except json.JSONDecodeError as e:
-                    logger.warning("Invalid JSON message: %s", e)
-
-        except websockets.ConnectionClosed as e:
-            logger.debug("WebSocket closed: %s", e)
-            raise
-        except Exception as e:
-            logger.error("WebSocket error: %s", e)
-            raise
+            await asyncio.wait_for(self._stop.wait(), timeout=delay)
+        except TimeoutError:
+            pass
 
     async def _reconnect_with_backoff(self) -> None:
-        """Reconnect with exponential backoff and jitter, retrying until connected or stopped."""
+        """Retry until the socket and all registrations succeed, or the stream stops."""
         while self._running:
-            # Add jitter
-            jitter = random.uniform(0, RECONNECT_JITTER * self._reconnect_delay)
-            delay = self._reconnect_delay + jitter
-
-            logger.debug("Reconnecting in %.1f seconds", delay)
-            await asyncio.sleep(delay)
-
-            # Increase delay for next time (exponential backoff)
-            self._reconnect_delay = min(
-                self._reconnect_delay * 2,
-                RECONNECT_MAX_DELAY,
-            )
-
-            # Refresh token if we have a callback
-            if self._refresh_callback:
-                try:
-                    await self._refresh_callback()
-                except Exception as e:
-                    logger.warning("Token refresh failed: %s", e)
-
-            next_reconnect_delay = self._reconnect_delay
-            try:
-                await self._connect()
-
-                # Re-register all appliances
-                for serial, app, model in self._appliances:
-                    await self.add_appliance(serial, app, model)
+            delay = self._reconnect_delay
+            await self._wait_before_retry(delay + random.uniform(0, RECONNECT_JITTER * delay))
+            if not self._running:
                 return
-            except Exception as e:
-                # _connect() resets the delay before appliance registration can fail.
-                self._reconnect_delay = next_reconnect_delay
-                logger.warning("Reconnect failed: %r", e)
+            self._reconnect_delay = min(delay * 2, RECONNECT_MAX_DELAY)
+            try:
+                if self._refresh_callback:
+                    try:
+                        await self._refresh_callback()
+                    except ValueError as exc:
+                        raise StreamAuthenticationError("No usable refresh token") from exc
+                if not self._running:
+                    return
+                await self._connect()
+                return
+            except Exception as exc:
                 await self._close_ws()
+                if not self._retryable(exc):
+                    raise
+                logger.warning("Reconnect failed: %s", type(exc).__name__)
 
     async def connect(self) -> None:
-        """Connect to the WebSocket server."""
-        await self._connect()
+        """Make one connection attempt. Use listen() for automatic recovery."""
+        if self.is_connected:
+            return
+        self._stop.clear()
+        try:
+            await self._connect()
+        except (Exception, asyncio.CancelledError) as exc:
+            await self._close_ws()
+            if isinstance(exc, Exception):
+                self._check_auth(exc, retry=False)
+            raise
 
     async def disconnect(self) -> None:
-        """Disconnect from the WebSocket server."""
+        """Stop automatic recovery, close the transport and forget cached state."""
         self._running = False
-
-        if self._ping_task:
-            self._ping_task.cancel()
-            try:
-                await self._ping_task
-            except asyncio.CancelledError:
-                pass
-            self._ping_task = None
-
-        if self._ws:
-            await self._ws.close()
-            self._ws = None
-
+        self._stop.set()
+        await self._cancel_ping_task()
+        if self._ws is not None:
+            await self._close_ws()
         self._state_cache.clear()
         self._appliances.clear()
-
-        logger.debug("WebSocket disconnected")
+        self._load_subscriptions = None
+        self._rejected = False
 
     async def _cancel_ping_task(self) -> None:
         """Cancel and await the ping task if it exists."""
@@ -340,81 +415,50 @@ class BrevilleWsClient:
             self._ping_task = None
 
     async def _close_ws(self) -> None:
-        """Close the WebSocket connection if open."""
-        if self._ws:
+        """Announce the loss before waiting for the transport to close."""
+        ws, self._ws = self._ws, None
+        self._set_connected(False)
+        if ws is not None:
             try:
-                await self._ws.close()
+                await ws.close()
             except Exception:
-                pass
-            self._ws = None
+                logger.debug("Error closing WebSocket", exc_info=True)
 
-    async def listen(self, auto_reconnect: bool = True) -> AsyncIterator[dict[str, Any]]:
-        """
-        Listen for messages from the WebSocket.
-
-        This is the main entry point for streaming state updates.
-        It handles reconnection automatically.
-
-        Args:
-            auto_reconnect: Whether to automatically reconnect on disconnect
-
-        Yields:
-            Parsed JSON messages
-        """
+    async def listen(self, auto_reconnect: bool = True) -> AsyncGenerator[dict[str, Any], None]:
+        """Yield messages and recover from transient startup or transport failures."""
+        if self._running:
+            raise RuntimeError("A listener is already running")
         self._running = True
-
+        self._stop.clear()
         try:
             while self._running:
                 try:
-                    # Connect if not connected
-                    if not self._ws:
+                    if self._ws is None:
                         await self._connect()
-
-                        # Register all appliances
-                        for serial, app, model in self._appliances:
-                            await self.add_appliance(serial, app, model)
-
-                    # Start ping task
+                    if not self._running:
+                        break
                     self._ping_task = asyncio.create_task(self._ping_loop())
-
-                    # Receive messages
                     async for message in self._receive_loop():
                         yield message
-
-                    # _receive_loop() returned normally: websockets silently swallows
-                    # ConnectionClosedOK so the async-for exits without raising.
-                    # Fall through to shared cleanup below.
-                    logger.debug("WebSocket receive loop ended cleanly")
-
                 except websockets.ConnectionClosed:
-                    # Connection closed (with error or timeout) — fall through to cleanup.
                     pass
-
-                except Exception as e:
-                    logger.error("Unexpected error: %s", e)
+                except Exception as exc:
+                    if not self._retryable(exc, retry=auto_reconnect):
+                        raise
+                    logger.warning("Stream interrupted: %s", type(exc).__name__)
+                finally:
                     await self._cancel_ping_task()
                     await self._close_ws()
 
-                    if not auto_reconnect or not self._running:
-                        raise
-
-                    await self._reconnect_with_backoff()
-                    continue
-
-                # Shared cleanup for normal exit and ConnectionClosed.
-                await self._cancel_ping_task()
-                await self._close_ws()
-
                 if not auto_reconnect or not self._running:
                     break
-
                 await self._reconnect_with_backoff()
         finally:
-            # Ensure cleanup on any exit (CancelledError, GeneratorExit, etc.)
-            await self._cancel_ping_task()
-            await self._close_ws()
+            self._running = False
+            if self._ws is not None:
+                await self._close_ws()
 
-    async def listen_states(self, auto_reconnect: bool = True) -> AsyncIterator[DeviceState]:
+    async def listen_states(self, auto_reconnect: bool = True) -> AsyncGenerator[DeviceState, None]:
         """
         Listen for state updates only.
 
@@ -428,11 +472,19 @@ class BrevilleWsClient:
         Yields:
             DeviceState objects
         """
-        async for message in self.listen(auto_reconnect):
-            if message.get("messageType") == "stateReport":
-                serial = message.get("serialNumber")
-                if serial and serial in self._state_cache:
-                    yield self._state_cache[serial]
+        # Each parsed stateReport replaces the cached object, so an unchanged
+        # object means this report failed to parse; don't re-yield the old state.
+        last_yielded = self.get_all_states()
+        async with aclosing(self.listen(auto_reconnect)) as messages:
+            async for message in messages:
+                if message.get("messageType") == "stateReport":
+                    serial = message.get("serialNumber")
+                    if not isinstance(serial, str):
+                        continue
+                    state = self._state_cache.get(serial)
+                    if state is not None and state is not last_yielded.get(serial):
+                        last_yielded[serial] = state
+                        yield state
 
     async def send_raw(self, message: dict[str, Any]) -> None:
         """

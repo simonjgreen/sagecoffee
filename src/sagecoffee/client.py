@@ -1,7 +1,8 @@
 """High-level client facade for Sage Coffee library."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from typing import Any
 
 from sagecoffee.auth import AuthClient
@@ -9,7 +10,7 @@ from sagecoffee.http_api import DEFAULT_APP, BrevilleApiClient
 from sagecoffee.logging import get_logger
 from sagecoffee.models import Appliance, DeviceState, TokenSet
 from sagecoffee.store import ConfigStore
-from sagecoffee.ws_client import BrevilleWsClient
+from sagecoffee.ws_client import BrevilleWsClient, StreamAuthenticationError
 
 logger = get_logger("client")
 
@@ -154,6 +155,7 @@ class SageCoffeeClient:
         app: str | None = DEFAULT_APP,
         httpx_client: Any | None = None,
         ssl_context: Any | None = None,
+        on_connection_change: Callable[[bool], None] | None = None,
     ):
         """
         Initialize the Sage Coffee client.
@@ -166,6 +168,7 @@ class SageCoffeeClient:
             app: App identifier for API requests (None falls back to DEFAULT_APP)
             httpx_client: Optional pre-configured httpx.AsyncClient
             ssl_context: Optional pre-configured SSL context for WebSocket
+            on_connection_change: Called immediately when stream connectivity changes
         """
         self._client_id = client_id
         # Callers (e.g. a stale Home Assistant config entry) may pass None here;
@@ -174,11 +177,13 @@ class SageCoffeeClient:
         self._store = store
         self._httpx_client = httpx_client
         self._ssl_context = ssl_context
+        self._on_connection_change = on_connection_change
 
         # Set up auth client
         self._auth_client = AuthClient(client_id, httpx_client)
 
         # Set up tokens
+        initial_tokens: TokenSet | None
         if tokens:
             initial_tokens = tokens
         elif refresh_token:
@@ -205,12 +210,15 @@ class SageCoffeeClient:
         self._appliances: list[Appliance] | None = None
 
     @classmethod
-    def from_config(cls, store: ConfigStore) -> "SageCoffeeClient":
+    def from_config(
+        cls, store: ConfigStore, *, on_connection_change: Callable[[bool], None] | None = None
+    ) -> "SageCoffeeClient":
         """
         Create a client from a ConfigStore.
 
         Args:
             store: ConfigStore with credentials
+            on_connection_change: Synchronous state stream connectivity observer
 
         Returns:
             Configured SageCoffeeClient
@@ -222,9 +230,10 @@ class SageCoffeeClient:
             raise ValueError("ConfigStore is not configured (missing client_id or refresh_token)")
 
         return cls(
-            client_id=store.client_id,  # type: ignore
+            client_id=store.client_id,
             store=store,
             app=store.app,
+            on_connection_change=on_connection_change,
         )
 
     @property
@@ -248,6 +257,11 @@ class SageCoffeeClient:
             )
         return self._api_client
 
+    @property
+    def is_connected(self) -> bool:
+        """Whether the state stream is connected, independent of cached reports."""
+        return self._ws_client is not None and self._ws_client.is_connected
+
     def _get_ws_client(self) -> BrevilleWsClient:
         """Get or create the WebSocket client."""
         if self._ws_client is None:
@@ -255,6 +269,7 @@ class SageCoffeeClient:
                 get_id_token=self._token_manager.get_id_token,
                 refresh_token_callback=self._token_manager.refresh,
                 ssl_context=self._ssl_context,
+                on_connection_change=self._on_connection_change,
             )
         return self._ws_client
 
@@ -501,62 +516,48 @@ class SageCoffeeClient:
 
     # WebSocket methods
 
+    def _prepare_stream(self, serial: str | None, subscribe_all: bool) -> BrevilleWsClient:
+        """Resolve subscriptions inside the stream's retry boundary."""
+
+        async def subscriptions() -> list[tuple[str, str, str]]:
+            if self.tokens is None:
+                raise StreamAuthenticationError("No tokens available")
+            if serial:
+                appliances = [await self.get_appliance(serial)]
+            elif subscribe_all:
+                appliances = await self.list_appliances()
+            else:
+                appliances = []
+            return [(a.serial_number, self._app, a.model) for a in appliances]
+
+        ws = self._get_ws_client()
+        ws.set_subscription_loader(subscriptions)
+        return ws
+
     async def connect_state_stream(
         self,
         serial: str | None = None,
         subscribe_all: bool = True,
     ) -> BrevilleWsClient:
-        """
-        Connect to the state stream WebSocket.
-
-        Args:
-            serial: Specific appliance serial to subscribe to
-            subscribe_all: If True and no serial, subscribe to all appliances
-
-        Returns:
-            Connected BrevilleWsClient
-        """
-        ws = self._get_ws_client()
+        """Connect once and register the requested appliances, propagating failures."""
+        ws = self._prepare_stream(serial, subscribe_all)
         await ws.connect()
-
-        if serial:
-            # Subscribe to specific appliance
-            appliance = await self.get_appliance(serial)
-            await ws.add_appliance(
-                appliance.serial_number,
-                app=self._app,
-                model=appliance.model,
-            )
-        elif subscribe_all:
-            # Subscribe to all appliances
-            appliances = await self.list_appliances()
-            for appliance in appliances:
-                await ws.add_appliance(
-                    appliance.serial_number,
-                    app=self._app,
-                    model=appliance.model,
-                )
-
         return ws
 
     async def tail_state(
         self,
         serial: str | None = None,
         subscribe_all: bool = True,
-    ) -> AsyncIterator[DeviceState]:
-        """
-        Stream state updates for appliances.
+    ) -> AsyncGenerator[DeviceState, None]:
+        """Stream reports, retrying transient startup and connection failures.
 
-        Args:
-            serial: Specific appliance serial to subscribe to
-            subscribe_all: If True and no serial, subscribe to all appliances
-
-        Yields:
-            DeviceState objects as they arrive
+        With no serial, subscribe to all appliances unless subscribe_all is false.
+        StreamAuthenticationError indicates that credentials need attention.
         """
-        ws = await self.connect_state_stream(serial, subscribe_all)
-        async for state in ws.listen_states():
-            yield state
+        ws = self._prepare_stream(serial, subscribe_all)
+        async with aclosing(ws.listen_states()) as states:
+            async for state in states:
+                yield state
 
     def get_last_state(self, serial: str | None = None) -> DeviceState | None:
         """

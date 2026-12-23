@@ -4,6 +4,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 from sagecoffee.client import SageCoffeeClient, TokenManager
 from sagecoffee.models import Appliance, DeviceState, StateReport, TokenSet
+from sagecoffee.ws_client import StreamAuthenticationError
 
 try:
     __version__ = version("sagecoffee")
@@ -16,4 +17,5 @@ __all__ = [
     "TokenSet",
     "SageCoffeeClient",
     "TokenManager",
+    "StreamAuthenticationError",
 ]
