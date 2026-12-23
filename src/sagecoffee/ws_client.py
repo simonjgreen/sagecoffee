@@ -94,6 +94,8 @@ class BrevilleWsClient:
 
         # State cache per serial number
         self._state_cache: dict[str, DeviceState] = {}
+        self._current_serials: set[str] = set()
+        self._state_updated = asyncio.Event()
 
         # Registered appliances
         self._appliances: list[tuple[str, str, str]] = []  # (serial, app, model)
@@ -111,6 +113,7 @@ class BrevilleWsClient:
         if self._connected == connected:
             return
         self._connected = connected
+        self._current_serials.clear()
         if self._on_connection_change:
             try:
                 self._on_connection_change(connected)
@@ -122,6 +125,21 @@ class BrevilleWsClient:
         if self._running or self._ws:
             raise RuntimeError("A state stream is already open")
         self._load_subscriptions = loader
+
+    @property
+    def is_listening(self) -> bool:
+        """Whether a consumer is reading reports, including during recovery."""
+        return self._running
+
+    async def wait_for_state(self, serial: str, after: DeviceState | None = None) -> DeviceState:
+        """Wait for a report from the current connection without a second reader."""
+        while True:
+            if self.is_connected and serial in self._current_serials:
+                state = self._state_cache[serial]
+                if state is not after:
+                    return state
+            self._state_updated.clear()
+            await self._state_updated.wait()
 
     def get_last_state(self, serial: str | None = None) -> DeviceState | None:
         """
@@ -275,6 +293,8 @@ class BrevilleWsClient:
 
                 # Update cache
                 self._state_cache[report.serial_number] = state
+                self._current_serials.add(report.serial_number)
+                self._state_updated.set()
 
                 logger.debug(
                     "State update for %s: %s",

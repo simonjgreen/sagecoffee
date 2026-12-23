@@ -491,12 +491,14 @@ class TestBrevilleApiClient:
             http_client=http_client,
         )
 
-        result = await client.disable_wake_schedule("ABC123")
+        result = await client.disable_wake_schedule(
+            "ABC123", [{"cron": "20 6 * * 1-5", "on": True}]
+        )
 
         import json
 
         body = json.loads(captured_body)
-        assert body["cfg"]["wake_schedule"] == []
+        assert body["cfg"]["wake_schedule"] == [{"cron": "20 6 * * 1-5", "on": False}]
         assert result == {"success": True}
 
 class TestSyncBrevilleApiClient:

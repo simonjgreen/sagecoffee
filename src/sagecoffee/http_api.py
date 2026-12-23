@@ -9,6 +9,7 @@ import httpx
 
 from sagecoffee.logging import get_logger, redact_dict
 from sagecoffee.models import Appliance
+from sagecoffee.schedules import Schedule, edit_schedule, validate_schedule
 
 logger = get_logger("http_api")
 
@@ -282,18 +283,28 @@ class BrevilleApiClient:
             {"cfg": {"work_light_brightness": brightness}},
         )
 
+    async def set_wake_schedules(self, serial: str, schedules: Schedule) -> dict[str, Any]:
+        """Replace the complete list. Appliances ignore empty lists."""
+        if not validate_schedule(schedules):
+            raise ValueError("Cannot clear wake schedules with an empty list")
+        return await self.set_coffee_params(serial, {"cfg": {"wake_schedule": schedules}})
+
     async def set_wake_schedule(
         self, serial: str, cron: str, enabled: bool = True
     ) -> dict[str, Any]:
-        """Set wake schedule using cron format (e.g., "20 6 * * 1-5" for 6:20 AM weekdays)."""
-        logger.info("Setting wake schedule to '%s' (enabled=%s) for %s", cron, enabled, serial)
-        schedule = [{"cron": cron, "on": enabled}]
-        return await self.set_coffee_params(serial, {"cfg": {"wake_schedule": schedule}})
+        """Replace the whole list with one entry. Use SageCoffeeClient to merge."""
+        return await self.set_wake_schedules(serial, [{"cron": cron, "on": enabled}])
 
-    async def disable_wake_schedule(self, serial: str) -> dict[str, Any]:
-        """Disable the wake schedule."""
-        logger.info("Disabling wake schedule for %s", serial)
-        return await self.set_coffee_params(serial, {"cfg": {"wake_schedule": []}})
+    async def disable_wake_schedule(
+        self, serial: str, existing: Schedule | None = None, cron: str | None = None
+    ) -> dict[str, Any] | None:
+        """Disable matching entries in a supplied list. Use SageCoffeeClient to fetch it."""
+        if existing is None:
+            return None
+        updated = edit_schedule(existing, cron, False, append=False)
+        if updated == existing:
+            return None
+        return await self.set_wake_schedules(serial, updated)
 
     # The setters below remain disabled until confirmed supported.
     #

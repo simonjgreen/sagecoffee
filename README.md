@@ -83,6 +83,42 @@ sagectl tail --jsonl
 sagectl tail --fields state,boiler
 ```
 
+### 5. Manage wake schedules
+
+```bash
+# Add a weekday wake time or re-enable the matching schedule
+sagectl set wake-schedule --cron "0 7 * * 1-5"
+
+# Disable just that time, keeping all other schedules
+sagectl set wake-schedule --disable --cron "0 7 * * 1-5"
+
+# Disable every wake schedule without deleting any entries
+sagectl set wake-schedule --disable
+```
+
+Use `--serial` to choose the appliance. The same operations are available as
+`await client.set_wake_schedule(cron, enabled=True, serial=serial)` and
+`await client.disable_wake_schedule(serial=serial, cron=cron)`. Omit `cron` when
+disabling all entries. An unchanged schedule skips the write and returns `{}`
+for set or `None` for disable.
+
+The machine accepts a complete list. The client reads the current schedule,
+keeps the original order and extra fields, and changes only the matching
+entries. For simple weekday schedules, `00 07 * * 1-5` and `0 7 * * 1,2,3,4,5`
+match. Use `--disable --cron` to avoid adding a missing entry. Using
+`--disabled` with a new time creates a disabled entry.
+
+The client waits up to 15 seconds for a current report when required. A
+missing or malformed schedule raises `ValueError`, and a report timeout raises
+`TimeoutError`. Neither sends a schedule. Writes are serialized per appliance
+within one client. Avoid simultaneous edits from another client or the app
+because the API replaces the entire list.
+
+The low-level REST method `BrevilleApiClient.set_wake_schedule` still replaces
+the list with a single entry. Use `SageCoffeeClient` for ordinary edits. The
+REST disable helper needs the current entries as `existing` and skips the
+request when none are supplied.
+
 ## Environment Variables
 
 All configuration can be provided via environment variables:
@@ -242,6 +278,7 @@ state.boiler_temps        # List of BoilerState objects
 state.grind_size          # Grinder setting
 state.is_remote_wake_enabled  # Whether remote wake is allowed
 state.timezone            # Configured timezone
+state.wake_schedule       # Complete list, raises ValueError for missing/invalid data
 state.errors              # Original error list, e.g. [{"code": 29120}], or None
 state.raw_data            # Full raw state dict
 ```
@@ -313,6 +350,7 @@ The WebSocket returns state reports with this structure:
 | `sagectl tail` | Stream state updates |
 | `sagectl wake` | Wake up appliance |
 | `sagectl sleep` | Put appliance to sleep |
+| `sagectl set wake-schedule` | Add, enable or disable wake schedules |
 | `sagectl config` | Show configuration |
 | `sagectl raw ws '...'` | Send raw WebSocket message |
 | `sagectl raw http METHOD /path '...'` | Send raw HTTP request |

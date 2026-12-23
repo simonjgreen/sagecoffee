@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sagecoffee.schedules import Schedule, validate_schedule
+
 
 def _utcnow() -> datetime:
     """Get current UTC time as timezone-aware datetime."""
@@ -106,6 +108,21 @@ class DeviceState(BaseModel):
         """Get the reported state."""
         reported = self.raw_data.get("reported")
         return reported if isinstance(reported, dict) else {}
+
+    @property
+    def wake_schedule(self) -> Schedule:
+        """Return a complete schedule, distinguishing an empty list from unknown data."""
+        cfg = self.reported.get("cfg")
+        nested = cfg.get("default") if isinstance(cfg, dict) else None
+        dotted = self.reported.get("cfg.default")
+        values = [
+            block["wake_schedule"]
+            for block in (nested, dotted)
+            if isinstance(block, dict) and "wake_schedule" in block
+        ]
+        if len(values) == 2 and values[0] != values[1]:
+            raise ValueError("Conflicting wake schedules in appliance report")
+        return validate_schedule(values[0] if values else None)
 
     @property
     def errors(self) -> list[Any] | None:

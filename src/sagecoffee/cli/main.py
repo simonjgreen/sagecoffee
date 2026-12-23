@@ -662,11 +662,13 @@ def set_wake_schedule(
     ] = None,
     disable: Annotated[
         bool,
-        typer.Option("--disable", help="Disable the wake schedule"),
+        typer.Option("--disable", help="Disable all schedules or only the specified --cron"),
     ] = False,
     enabled: Annotated[
         bool,
-        typer.Option("--enabled/--disabled", help="Enable or disable when setting a cron", show_default=True),
+        typer.Option(
+            "--enabled/--disabled", help="Enable or disable when setting a cron", show_default=True
+        ),
     ] = True,
     serial: Annotated[
         str | None,
@@ -682,10 +684,6 @@ def set_wake_schedule(
         rprint("[red]Error:[/red] Provide --cron or use --disable.")
         raise typer.Exit(1)
 
-    if disable and cron:
-        rprint("[red]Error:[/red] Use either --cron or --disable, not both.")
-        raise typer.Exit(1)
-
     if debug:
         setup_logging(level=10)
 
@@ -695,14 +693,20 @@ def set_wake_schedule(
     async def _run() -> None:
         async with SageCoffeeClient.from_config(store) as client:
             if disable:
-                await client.disable_wake_schedule(serial)
-                rprint("[green]Wake schedule disabled.[/green]")
+                result = await client.disable_wake_schedule(serial, cron=cron)
+                if result is None:
+                    rprint("No matching enabled schedule.")
+                else:
+                    rprint("[green]Wake schedule disabled.[/green]")
             else:
                 await client.set_wake_schedule(cron or "", enabled, serial)
                 rprint(f"[green]Wake schedule set to '{cron}' (enabled={enabled}).[/green]")
 
     try:
         asyncio.run(_run())
+    except TimeoutError as e:
+        rprint(f"[red]Timeout:[/red] {e}")
+        raise typer.Exit(EXIT_TIMEOUT)
     except Exception as e:
         rprint(f"[red]Error:[/red] {e}")
         raise typer.Exit(EXIT_NETWORK_FAILURE)

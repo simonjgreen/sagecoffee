@@ -9,10 +9,13 @@ from sagecoffee.auth import AuthClient
 from sagecoffee.http_api import DEFAULT_APP, BrevilleApiClient
 from sagecoffee.logging import get_logger
 from sagecoffee.models import Appliance, DeviceState, TokenSet
+from sagecoffee.schedules import Schedule, edit_schedule
 from sagecoffee.store import ConfigStore
 from sagecoffee.ws_client import BrevilleWsClient, StreamAuthenticationError
 
 logger = get_logger("client")
+
+SCHEDULE_REPORT_TIMEOUT = 15.0
 
 
 class TokenManager:
@@ -206,6 +209,10 @@ class SageCoffeeClient:
         # Set up WS client (lazy)
         self._ws_client: BrevilleWsClient | None = None
 
+        # Serialize each machine's read-modify-write operations independently.
+        self._schedule_locks: dict[str, asyncio.Lock] = {}
+        self._superseded_schedules: dict[str, Schedule] = {}
+
         # Discovered appliances
         self._appliances: list[Appliance] | None = None
 
@@ -269,6 +276,7 @@ class SageCoffeeClient:
                 get_id_token=self._token_manager.get_id_token,
                 refresh_token_callback=self._token_manager.refresh,
                 ssl_context=self._ssl_context,
+                on_state=self._observe_schedule,
                 on_connection_change=self._on_connection_change,
             )
         return self._ws_client
@@ -284,6 +292,7 @@ class SageCoffeeClient:
             self._ws_client = None
 
         await self._auth_client.close()
+        self._superseded_schedules.clear()
 
         self._appliances = None
 
@@ -463,22 +472,84 @@ class SageCoffeeClient:
         api = self._get_api_client()
         return await api.set_work_light_brightness(appliance.serial_number, brightness)
 
+    def _observe_schedule(self, state: DeviceState) -> None:
+        """Retire a pre-write snapshot even when the app later restores that schedule."""
+        serial = state.serial_number
+        previous = self._superseded_schedules.get(serial)
+        if previous is None:
+            return
+        try:
+            if state.wake_schedule != previous:
+                del self._superseded_schedules[serial]
+        except ValueError:
+            # A partial snapshot cannot confirm a schedule change.
+            return
+
+    async def _read_schedule(self, appliance: Appliance) -> Schedule:
+        """Get a full report, waiting for any preceding write to show up."""
+        serial = appliance.serial_number
+        try:
+            async with asyncio.timeout(SCHEDULE_REPORT_TIMEOUT):
+                if self._ws_client and self._ws_client.is_listening:
+                    state = await self._ws_client.wait_for_state(serial)
+                    while state.wake_schedule == self._superseded_schedules.get(serial):
+                        state = await self._ws_client.wait_for_state(serial, after=state)
+                    return state.wake_schedule
+
+                # Standalone commands need a single snapshot. Keep this socket
+                # independent of the public stream, including its callbacks.
+                async with BrevilleWsClient(
+                    self._token_manager.get_id_token, ssl_context=self._ssl_context
+                ) as ws:
+                    await ws.add_appliance(serial, self._app, appliance.model)
+                    async with aclosing(ws.listen_states(auto_reconnect=False)) as states:
+                        async for state in states:
+                            if state.serial_number != serial:
+                                continue
+                            entries = state.wake_schedule
+                            if entries != self._superseded_schedules.get(serial):
+                                return entries
+        except TimeoutError as exc:
+            raise TimeoutError("Timed out waiting for a fresh wake schedule report") from exc
+        raise TimeoutError("Stream ended without a fresh wake schedule report")
+
+    async def _edit_schedule(
+        self, serial: str | None, cron: str | None, enabled: bool, *, append: bool
+    ) -> dict[str, Any] | None:
+        appliance = await self.get_appliance(serial)
+        serial = appliance.serial_number
+        async with self._schedule_locks.setdefault(serial, asyncio.Lock()):
+            existing = await self._read_schedule(appliance)
+            self._superseded_schedules.pop(serial, None)
+            updated = edit_schedule(existing, cron, enabled, append=append)
+            if updated == existing:
+                return None
+            # The next report can arrive either before or after the HTTP response.
+            # Never reuse the pre-write list for a second edit while waiting.
+            self._superseded_schedules[serial] = existing
+            try:
+                return await self._get_api_client().set_wake_schedules(serial, updated)
+            except Exception:
+                self._superseded_schedules.pop(serial, None)
+                raise
+
     async def set_wake_schedule(
         self,
         cron: str,
         enabled: bool = True,
         serial: str | None = None,
     ) -> dict[str, Any]:
-        """Set wake schedule using cron format (e.g., "20 6 * * 1-5")."""
-        appliance = await self.get_appliance(serial)
-        api = self._get_api_client()
-        return await api.set_wake_schedule(appliance.serial_number, cron, enabled)
+        """Add or toggle a wake schedule, preserving other entries and metadata."""
+        if not cron:
+            raise ValueError("A wake schedule cron is required")
+        result = await self._edit_schedule(serial, cron, enabled, append=True)
+        return result if result is not None else {}
 
-    async def disable_wake_schedule(self, serial: str | None = None) -> dict[str, Any]:
-        """Disable the wake schedule."""
-        appliance = await self.get_appliance(serial)
-        api = self._get_api_client()
-        return await api.disable_wake_schedule(appliance.serial_number)
+    async def disable_wake_schedule(
+        self, serial: str | None = None, cron: str | None = None
+    ) -> dict[str, Any] | None:
+        """Disable all wake schedules or one matching cron. Skip unchanged writes."""
+        return await self._edit_schedule(serial, cron, False, append=False)
 
     # The methods below remain disabled until confirmed supported.
     #
