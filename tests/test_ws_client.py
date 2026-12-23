@@ -200,8 +200,8 @@ class TestBrevilleWsClient:
         async def record_delay(delay: float) -> None:
             delays.append(delay)
 
-        monkeypatch.setattr("sagecoffee.ws_client.asyncio.sleep", record_delay)
         client = BrevilleWsClient(get_id_token=mock_get_token)
+        monkeypatch.setattr(client, "_wait_before_retry", record_delay)
         client._running = True
         client._appliances.append(("ABC123", "sageCoffee", "BES995"))
 

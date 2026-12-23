@@ -161,17 +161,54 @@ auth = AuthClient(client_id="...")
 tokens = await auth.password_realm_login(username, password)
 tokens = await auth.refresh(tokens.refresh_token)
 
+async def get_id_token():
+    return tokens.id_token
+
 # Direct HTTP API usage
-api = BrevilleApiClient(get_id_token=lambda: tokens.id_token)
+api = BrevilleApiClient(get_id_token=get_id_token)
 await api.wake("SERIAL123")
 
 # Direct WebSocket usage
-ws = BrevilleWsClient(get_id_token=lambda: tokens.id_token)
+ws = BrevilleWsClient(get_id_token=get_id_token)
 await ws.connect()
 await ws.add_appliance("SERIAL123")
 async for state in ws.listen_states():
     print(state.reported_state)
 ```
+
+### Monitoring stream connectivity
+
+Pass a synchronous callback to `SageCoffeeClient`, `SageCoffeeClient.from_config`
+or `BrevilleWsClient` to observe connection changes. Keep the callback short
+because it runs on the event loop. You can also read `client.is_connected`.
+
+```python
+from sagecoffee import SageCoffeeClient, StreamAuthenticationError
+
+def connection_changed(connected: bool) -> None:
+    print("Connected" if connected else "Disconnected")
+
+async def watch(store):
+    async with SageCoffeeClient.from_config(
+        store, on_connection_change=connection_changed
+    ) as client:
+        try:
+            async for state in client.tail_state():
+                print(state.serial_number, state.reported_state, state.errors)
+        except StreamAuthenticationError:
+            print("Sign in again to resume streaming")
+```
+
+- `True` means the socket opened and registration messages were sent. A
+  machine may be asleep or may still be waiting for its first report.
+- `False` signals a failed first attempt, a dropped connection or a closed
+  stream. Repeated failures during an outage produce a single notification.
+- `tail_state()` retries temporary failures during discovery, connection and
+  registration, and resubscribes after a disconnect. `connect_state_stream()`
+  makes one attempt for callers that need control over startup.
+- A cached report can outlive a temporary outage. Track the receipt time of
+  each yielded state by serial number if you need a last-report timestamp.
+  Invalid reports never replay a cached state. Closing the client clears the cache.
 
 ## Token Refresh Logic
 
@@ -190,7 +227,8 @@ The library automatically handles token refresh:
 
 4. **WebSocket Reconnection**: If the WebSocket disconnects:
    - Exponential backoff with jitter
-   - Token refresh before reconnect if near expiry
+   - Token refresh before reconnect when a refresh callback is available
+   - A repeated authorization rejection stops the stream with `StreamAuthenticationError`
    - Automatic re-registration of appliances
 
 ## State Model
@@ -204,8 +242,13 @@ state.boiler_temps        # List of BoilerState objects
 state.grind_size          # Grinder setting
 state.is_remote_wake_enabled  # Whether remote wake is allowed
 state.timezone            # Configured timezone
+state.errors              # Original error list, e.g. [{"code": 29120}], or None
 state.raw_data            # Full raw state dict
 ```
+
+An explicit `errors: []` means the report contains no faults. Missing or
+non-list error data returns `None`. Entries in a list are preserved as received,
+including unknown codes and malformed entries.
 
 ## Machine Configuration Defaults
 

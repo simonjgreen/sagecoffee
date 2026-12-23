@@ -104,12 +104,24 @@ class DeviceState(BaseModel):
     @property
     def reported(self) -> dict[str, Any]:
         """Get the reported state."""
-        return self.raw_data.get("reported", {})
+        reported = self.raw_data.get("reported")
+        return reported if isinstance(reported, dict) else {}
+
+    @property
+    def errors(self) -> list[Any] | None:
+        """Return the reported list unchanged, or None for unknown error data.
+
+        An explicit empty list means clear. Preserve code objects, unknown codes
+        and malformed entries so consumers can distinguish partial reports.
+        """
+        errors = self.reported.get("errors")
+        return errors if isinstance(errors, list) else None
 
     @property
     def desired(self) -> dict[str, Any]:
         """Get the desired state."""
-        return self.raw_data.get("desired", {})
+        desired = self.raw_data.get("desired")
+        return desired if isinstance(desired, dict) else {}
 
     @property
     def reported_state(self) -> str | None:
