@@ -420,3 +420,24 @@ MIT License - see LICENSE file for details.
 ## Disclaimer
 
 This is an unofficial library. It is not affiliated with, endorsed by, or supported by Breville or Sage. Use at your own risk.
+
+## Oracle Dual Boiler release candidate
+
+The high-level client now checks the latest report before sending power-on, including
+through `set_state("ready")`. If the machine explicitly disables remote power-on,
+`RemoteWakeDisabledError` is raised. An unverifiable status can raise
+`ReportUnavailableError`. Both exceptions live in `sagecoffee.capabilities`.
+Handle these failures without retrying automatically. The low-level HTTP client
+is a raw transport and does not implement these checks.
+
+While the Oracle is awake, `set_auto_off_minutes(10, serial)` accepts 5, 10, 15 or 20.
+`set_temperature_unit("fahrenheit", serial)` or `"celsius"` affects only the display.
+Wait for reported confirmation before another edit.
+
+`remove_wake_schedule("30 7 * * 1-5", serial)` removes one exact match, retaining
+all other entries. It refuses to remove the last entry. Do not edit schedules
+simultaneously from the app. If confirmation fails, check the machine and the
+app before editing again.
+
+Thanks to b0dea and the community contributors listed in [Credits](CREDITS.md)
+for investigating these behaviours.
