@@ -7,9 +7,9 @@ from typing import Any
 
 from sagecoffee.auth import AuthClient
 from sagecoffee.capabilities import (
-    pending_change,
     RemoteWakeDisabledError,
     ReportUnavailableError,
+    pending_change,
     remote_wake_permission,
 )
 from sagecoffee.http_api import DEFAULT_APP, BrevilleApiClient
@@ -565,50 +565,50 @@ class SageCoffeeClient:
         """Remove one entry and verify the full replacement on a new subscription."""
         appliance = await self.get_appliance(serial)
         serial = appliance.serial_number
-        async with self._schedule_locks.setdefault(serial, asyncio.Lock()):
-            async with BrevilleWsClient(
-                self._token_manager.get_id_token, ssl_context=self._ssl_context
-            ) as ws:
-                await ws.add_appliance(serial, self._app, appliance.model)
-                async with aclosing(ws.listen_states(auto_reconnect=False)) as states:
-                    sent = False
-                    try:
-                        async with asyncio.timeout(SCHEDULE_REPORT_TIMEOUT):
-                            async for state in states:
-                                if state.serial_number != serial:
-                                    continue
-                                entries = state.wake_schedule
-                                if not sent:
-                                    if state.reported_state not in ("ready", "warming"):
-                                        raise ValueError(
-                                            "The machine must be awake to remove a schedule"
-                                        )
-                                    if pending_change(
-                                        state.desired
-                                    ) or entries == self._superseded_schedules.get(serial):
-                                        raise ValueError(
-                                            "A previous change is pending. Check the app first"
-                                        )
-                                    original = entries
-                                    updated = remove_one(original, cron)
-                                    self._superseded_schedules[serial] = original
-                                    sent = True
-                                    await self._get_api_client().set_wake_schedules(serial, updated)
-                                    continue
-                                if entries == original or pending_change(state.desired):
-                                    continue
-                                if entries != updated:
+        async with (
+            self._schedule_locks.setdefault(serial, asyncio.Lock()),
+            BrevilleWsClient(self._token_manager.get_id_token, ssl_context=self._ssl_context) as ws,
+        ):
+            await ws.add_appliance(serial, self._app, appliance.model)
+            async with aclosing(ws.listen_states(auto_reconnect=False)) as states:
+                sent = False
+                try:
+                    async with asyncio.timeout(SCHEDULE_REPORT_TIMEOUT):
+                        async for state in states:
+                            if state.serial_number != serial:
+                                continue
+                            entries = state.wake_schedule
+                            if not sent:
+                                if state.reported_state not in ("ready", "warming"):
                                     raise ValueError(
-                                        "The schedule changed during removal. Check the app"
+                                        "The machine must be awake to remove a schedule"
                                     )
-                                if not self._ws_client or not self._ws_client.is_listening:
-                                    self._superseded_schedules.pop(serial, None)
-                                return
-                    except TimeoutError:
-                        pass
-                    raise TimeoutError(
-                        "Schedule removal unconfirmed. Check the app before editing again"
-                    )
+                                if pending_change(
+                                    state.desired
+                                ) or entries == self._superseded_schedules.get(serial):
+                                    raise ValueError(
+                                        "A previous change is pending. Check the app first"
+                                    )
+                                original = entries
+                                updated = remove_one(original, cron)
+                                self._superseded_schedules[serial] = original
+                                sent = True
+                                await self._get_api_client().set_wake_schedules(serial, updated)
+                                continue
+                            if entries == original or pending_change(state.desired):
+                                continue
+                            if entries != updated:
+                                raise ValueError(
+                                    "The schedule changed during removal. Check the app"
+                                )
+                            if not self._ws_client or not self._ws_client.is_listening:
+                                self._superseded_schedules.pop(serial, None)
+                            return
+                except TimeoutError:
+                    pass
+                raise TimeoutError(
+                    "Schedule removal unconfirmed. Check the app before editing again"
+                )
 
     async def set_wake_schedule(
         self,
@@ -648,21 +648,31 @@ class SageCoffeeClient:
     #     api = self._get_api_client()
     #     return await api.set_steam_temp(appliance.serial_number, temp)
     #
-    # async def set_auto_off_time(self, minutes: int, serial: str | None = None) -> dict[str, Any]:
-    #     """Set the auto-off idle time in minutes."""
-    #     appliance = await self.get_appliance(serial)
-    #     api = self._get_api_client()
-    #     return await api.set_auto_off_time(appliance.serial_number, minutes)
-    #
-    # async def set_temp_unit(self, celsius: bool = True, serial: str | None = None) -> dict[str, Any]:
-    #     """Set temperature unit (Celsius or Fahrenheit)."""
-    #     appliance = await self.get_appliance(serial)
-    #     api = self._get_api_client()
-    #     return await api.set_temp_unit(appliance.serial_number, celsius)
-    #
-    # -------------------------------------------------------------------------
+    async def _set_oracle_setting(self, key: str, value: int, serial: str | None) -> dict[str, Any]:
+        appliance = await self.get_appliance(serial)
+        if appliance.model not in ("BES995", "SES995"):
+            raise ValueError("Setting unavailable on this model")
+        state = await self._command_report(appliance)
+        if state.reported_state not in ("ready", "warming") or pending_change(state.desired):
+            raise ValueError("Wait for the machine to wake and finish applying changes")
+        cfg = state.reported.get("cfg")
+        defaults = cfg.get("default") if isinstance(cfg, dict) else None
+        defaults = defaults or state.reported.get("cfg.default")
+        if not isinstance(defaults, dict) or type(defaults.get(key)) is not int:
+            raise ReportUnavailableError
+        return await self.set_coffee_params({"cfg": {key: value}}, appliance.serial_number)
 
-    # WebSocket methods
+    async def set_auto_off_minutes(self, minutes: int, serial: str | None = None) -> dict[str, Any]:
+        """Set the machine's idle timeout using its supported options."""
+        if type(minutes) is not int or minutes not in (5, 10, 15, 20):
+            raise ValueError("Choose 5, 10, 15 or 20 minutes")
+        return await self._set_oracle_setting("idle_time", minutes, serial)
+
+    async def set_temperature_unit(self, unit: str, serial: str | None = None) -> dict[str, Any]:
+        """Set the display unit only. Telemetry remains Celsius."""
+        if unit not in ("celsius", "fahrenheit"):
+            raise ValueError("Choose celsius or fahrenheit")
+        return await self._set_oracle_setting("temp_unit", int(unit == "fahrenheit"), serial)
 
     def _prepare_stream(self, serial: str | None, subscribe_all: bool) -> BrevilleWsClient:
         """Resolve subscriptions inside the stream's retry boundary."""

@@ -94,3 +94,21 @@ def sample_token_response() -> dict:
         "token_type": "Bearer",
         "scope": "openid profile email offline_access",
     }
+
+
+@pytest.fixture
+async def machine(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from sagecoffee import Appliance, SageCoffeeClient, TokenSet
+    from tests.mocks.ws_mock import MockWebSocket
+
+    async with SageCoffeeClient("id", tokens=TokenSet(id_token="test")) as client:
+        client._appliances = [Appliance(serialNumber="ABC", model="BES995")]
+        api = client._get_api_client()
+        monkeypatch.setattr(api, "set_coffee_params", AsyncMock(return_value={"ok": True}))
+        ws = client._get_ws_client()
+        ws._ws = MockWebSocket()
+        ws._running = True
+        ws._set_connected(True)
+        yield client, ws, api.set_coffee_params

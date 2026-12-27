@@ -2,37 +2,25 @@
 
 import asyncio
 from unittest.mock import AsyncMock
+
 import pytest
-from sagecoffee import Appliance, SageCoffeeClient, TokenSet
+
 from tests.mocks.ws_mock import MockWebSocket
 
 
 def report(flag=True, version=2, state="asleep", serial="ABC"):
-    return dict(
-        messageType="stateReport",
-        serialNumber=serial,
-        version=version,
-        data={
+    return {
+        "messageType": "stateReport",
+        "serialNumber": serial,
+        "version": version,
+        "data": {
             "reported": {
                 "state": state,
                 "pairing": {"remote_wake": flag},
                 "cfg.default": {"remote_wake_enable": True, "idle_time": 20, "temp_unit": 0},
             }
         },
-    )
-
-
-@pytest.fixture
-async def machine(monkeypatch):
-    async with SageCoffeeClient("id", tokens=TokenSet(id_token="test")) as client:
-        client._appliances = [Appliance(serialNumber="ABC", model="BES995")]
-        api = client._get_api_client()
-        monkeypatch.setattr(api, "set_coffee_params", AsyncMock(return_value={"ok": True}))
-        ws = client._get_ws_client()
-        ws._ws = MockWebSocket()
-        ws._running = True
-        ws._set_connected(True)
-        yield client, ws, api.set_coffee_params
+    }
 
 
 @pytest.mark.parametrize(
