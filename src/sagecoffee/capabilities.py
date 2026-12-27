@@ -23,6 +23,11 @@ def remote_wake_permission(reported: dict[str, Any]) -> bool | None:
     if not isinstance(pairing, dict):
         raise ReportUnavailableError
     if "remote_wake" not in pairing:
+        cfg = reported.get("cfg")
+        defaults = cfg.get("default") if isinstance(cfg, dict) else None
+        defaults = defaults or reported.get("cfg.default")
+        if not isinstance(defaults, dict) or not defaults:
+            raise ReportUnavailableError
         return None
     value = pairing["remote_wake"]
     if not isinstance(value, bool):
@@ -30,8 +35,10 @@ def remote_wake_permission(reported: dict[str, Any]) -> bool | None:
     return value
 
 
-def pending_change(desired: dict[str, Any]) -> bool:
+def pending_change(desired: Any) -> bool:
     """Ignore only idle firmware metadata present even when no write is pending."""
+    if not isinstance(desired, dict):
+        return True
     return bool(desired.keys() - {"REQUEST", "REQUESTID", "PACKAGE_VERSION"}) or desired.get(
         "REQUEST"
     ) not in (None, "None")

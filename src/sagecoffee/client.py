@@ -218,6 +218,7 @@ class SageCoffeeClient:
         # Serialize each machine's read-modify-write operations independently.
         self._schedule_locks: dict[str, asyncio.Lock] = {}
         self._superseded_schedules: dict[str, Schedule] = {}
+        self._pending_removals: dict[str, Schedule] = {}
 
         # Discovered appliances
         self._appliances: list[Appliance] | None = None
@@ -299,6 +300,7 @@ class SageCoffeeClient:
 
         await self._auth_client.close()
         self._superseded_schedules.clear()
+        self._pending_removals.clear()
 
         self._appliances = None
 
@@ -382,6 +384,26 @@ class SageCoffeeClient:
 
     # REST API methods
 
+    def _guard_report(self, state: DeviceState) -> Callable[[], None]:
+        """An intervening report or reconnect invalidates this authorization."""
+        stream = self._ws_client
+        generation = stream.connection_generation if stream and stream.is_listening else None
+
+        def check() -> None:
+            if (
+                generation is not None
+                and stream
+                and (
+                    not stream.is_connected
+                    or not stream.is_listening
+                    or stream.connection_generation != generation
+                    or stream.get_last_state(state.serial_number) is not state
+                )
+            ):
+                raise ReportUnavailableError
+
+        return check
+
     async def _command_report(self, appliance: Appliance) -> DeviceState:
         """Read this connection's report or take an isolated one-shot snapshot."""
         serial = appliance.serial_number
@@ -453,6 +475,7 @@ class SageCoffeeClient:
             API response
         """
         appliance = await self.get_appliance(serial)
+        api = self._get_api_client()
         if params.get("state") == "ready":
             state = await self._command_report(appliance)
             if state.serial_number != appliance.serial_number:
@@ -461,7 +484,9 @@ class SageCoffeeClient:
                 raise RemoteWakeDisabledError
             if state.reported_state not in ("asleep", "warming", "ready"):
                 raise ReportUnavailableError
-        api = self._get_api_client()
+            return await api.set_coffee_params(
+                appliance.serial_number, params, before_send=self._guard_report(state)
+            )
         return await api.set_coffee_params(appliance.serial_number, params)
 
     # -------------------------------------------------------------------------
@@ -561,6 +586,29 @@ class SageCoffeeClient:
                 self._superseded_schedules.pop(serial, None)
                 raise
 
+    def _check_removal_snapshot(self, state: DeviceState) -> None:
+        """Cross-check an independent snapshot against the account listener."""
+        serial = state.serial_number
+        if state.reported_state not in ("ready", "warming"):
+            raise ValueError("The machine must be awake to remove a schedule")
+        if pending_change(state.raw_data.get("desired", {})):
+            raise ValueError("A previous change is pending. Check the app first")
+        stream = self._ws_client
+        if not stream or not stream.is_listening:
+            return
+        live = stream.get_last_state(serial)
+        if (
+            not stream.is_connected
+            or live is None
+            or live.reported_state not in ("ready", "warming")
+            or pending_change(live.raw_data.get("desired", {}))
+            or live.wake_schedule != state.wake_schedule
+            or (
+                live.version is not None and (state.version is None or live.version > state.version)
+            )
+        ):
+            raise ValueError("Conflicting schedule reports. Check the app before editing")
+
     async def remove_wake_schedule(self, cron: str, serial: str | None = None) -> None:
         """Remove one entry and verify the full replacement on a new subscription."""
         appliance = await self.get_appliance(serial)
@@ -571,36 +619,49 @@ class SageCoffeeClient:
         ):
             await ws.add_appliance(serial, self._app, appliance.model)
             async with aclosing(ws.listen_states(auto_reconnect=False)) as states:
-                sent = False
                 try:
                     async with asyncio.timeout(SCHEDULE_REPORT_TIMEOUT):
+                        async for snapshot in states:
+                            if snapshot.serial_number == serial:
+                                break
+                        else:
+                            raise ReportUnavailableError
+                        self._check_removal_snapshot(snapshot)
+                        original = snapshot.wake_schedule
+                        if original == self._superseded_schedules.get(serial) or (
+                            serial in self._pending_removals
+                            and self._pending_removals[serial] != original
+                        ):
+                            raise ValueError("Previous schedule change unconfirmed. Check the app")
+                        updated = remove_one(original, cron)
+
+                        def authorize() -> None:
+                            if not ws.is_connected:
+                                raise ReportUnavailableError
+                            self._check_removal_snapshot(snapshot)
+                            self._superseded_schedules[serial] = original
+                            self._pending_removals[serial] = updated
+
+                        await self._get_api_client().set_coffee_params(
+                            serial, {"cfg": {"wake_schedule": updated}}, before_send=authorize
+                        )
                         async for state in states:
-                            if state.serial_number != serial:
+                            if state.serial_number != serial or pending_change(
+                                state.raw_data.get("desired", {})
+                            ):
+                                continue
+                            if snapshot.version is not None and (
+                                state.version is None or state.version <= snapshot.version
+                            ):
                                 continue
                             entries = state.wake_schedule
-                            if not sent:
-                                if state.reported_state not in ("ready", "warming"):
-                                    raise ValueError(
-                                        "The machine must be awake to remove a schedule"
-                                    )
-                                if pending_change(
-                                    state.desired
-                                ) or entries == self._superseded_schedules.get(serial):
-                                    raise ValueError(
-                                        "A previous change is pending. Check the app first"
-                                    )
-                                original = entries
-                                updated = remove_one(original, cron)
-                                self._superseded_schedules[serial] = original
-                                sent = True
-                                await self._get_api_client().set_wake_schedules(serial, updated)
-                                continue
-                            if entries == original or pending_change(state.desired):
+                            if entries == original:
                                 continue
                             if entries != updated:
                                 raise ValueError(
                                     "The schedule changed during removal. Check the app"
                                 )
+                            self._pending_removals.pop(serial, None)
                             if not self._ws_client or not self._ws_client.is_listening:
                                 self._superseded_schedules.pop(serial, None)
                             return
@@ -653,14 +714,18 @@ class SageCoffeeClient:
         if appliance.model not in ("BES995", "SES995"):
             raise ValueError("Setting unavailable on this model")
         state = await self._command_report(appliance)
-        if state.reported_state not in ("ready", "warming") or pending_change(state.desired):
+        if state.reported_state not in ("ready", "warming") or pending_change(
+            state.raw_data.get("desired", {})
+        ):
             raise ValueError("Wait for the machine to wake and finish applying changes")
         cfg = state.reported.get("cfg")
         defaults = cfg.get("default") if isinstance(cfg, dict) else None
         defaults = defaults or state.reported.get("cfg.default")
         if not isinstance(defaults, dict) or type(defaults.get(key)) is not int:
             raise ReportUnavailableError
-        return await self.set_coffee_params({"cfg": {key: value}}, appliance.serial_number)
+        return await self._get_api_client().set_coffee_params(
+            appliance.serial_number, {"cfg": {key: value}}, before_send=self._guard_report(state)
+        )
 
     async def set_auto_off_minutes(self, minutes: int, serial: str | None = None) -> dict[str, Any]:
         """Set the machine's idle timeout using its supported options."""

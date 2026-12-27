@@ -1,5 +1,7 @@
 """Oracle settings are single-field requests only on a known awake machine."""
 
+from unittest.mock import ANY
+
 import pytest
 
 from .test_remote_wake import report
@@ -17,7 +19,7 @@ async def test_setting(machine, method, value, key, wire):
     client, ws, write = machine
     ws._handle_message(report(state="ready"))
     await getattr(client, method)(value)
-    write.assert_awaited_once_with("ABC", {"cfg": {key: wire}})
+    write.assert_awaited_once_with("ABC", {"cfg": {key: wire}}, before_send=ANY)
 
 
 @pytest.mark.parametrize("bad", ["asleep", "model", "partial", "pending"])

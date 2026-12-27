@@ -1,7 +1,7 @@
 """Guard wake across public command paths without guessing a missing flag."""
 
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import pytest
 
@@ -73,7 +73,7 @@ async def test_current_report_and_legacy(machine, legacy):
         del message["data"]["reported"]["pairing"]
     ws._handle_message(message)
     await client.wake()
-    write.assert_awaited_once_with("ABC", {"state": "ready"})
+    write.assert_awaited_once_with("ABC", {"state": "ready"}, before_send=ANY)
 
 
 async def test_one_shot(machine, monkeypatch):
@@ -85,3 +85,44 @@ async def test_one_shot(machine, monkeypatch):
         await client.wake()
     write.assert_not_called()
     assert socket._closed
+
+
+@pytest.mark.parametrize("version", [None, 2, 3])
+async def test_partial_report_cannot_override_disabled(machine, version):
+    client, ws, write = machine
+    ws._handle_message(report(False))
+    partial = report(version=version)
+    partial["data"]["reported"] = {"state": "asleep"}
+    ws._handle_message(partial)
+    with pytest.raises(ValueError):
+        await client.wake()
+    write.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [401, 429, 200])
+async def test_check_immediately_before_sending_and_never_retry(machine, status):
+    import httpx
+
+    from sagecoffee.http_api import BrevilleApiClient
+
+    client, ws, _ = machine
+    ws._handle_message(report())
+    requests = []
+
+    async def token():
+        if status == 200:
+            ws._set_connected(False)
+            ws._set_connected(True)
+            ws._handle_message(report(False))
+        return "test"
+
+    def handle(request):
+        requests.append(request)
+        ws._set_connected(False)
+        return httpx.Response(status, headers={"Retry-After": "0"}, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client._api_client = BrevilleApiClient(token, AsyncMock(), http_client=http)
+        with pytest.raises((ValueError, httpx.HTTPStatusError)):
+            await client.wake()
+    assert len(requests) == (0 if status == 200 else 1)

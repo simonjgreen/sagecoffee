@@ -82,6 +82,7 @@ class BrevilleApiClient:
         json: dict[str, Any] | None = None,
         params: dict[str, str] | None = None,
         retry_on_401: bool = True,
+        before_send: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """
         Make an API request.
@@ -119,6 +120,8 @@ class BrevilleApiClient:
             logger.debug("Request body: %s", redact_dict(json))
 
         try:
+            if before_send is not None:
+                before_send()
             response = await client.request(
                 method=method,
                 url=url,
@@ -128,7 +131,12 @@ class BrevilleApiClient:
             )
 
             # Handle 401 with retry
-            if response.status_code == 401 and retry_on_401 and self._refresh_callback:
+            if (
+                before_send is None
+                and response.status_code == 401
+                and retry_on_401
+                and self._refresh_callback
+            ):
                 logger.info("Got 401, refreshing token and retrying")
                 await self._refresh_callback()
                 headers = await self._get_headers()
@@ -141,7 +149,7 @@ class BrevilleApiClient:
                 )
 
             # Handle 429 with backoff
-            if response.status_code == 429:
+            if before_send is None and response.status_code == 429:
                 retry_after = int(response.headers.get("Retry-After", "5"))
                 logger.warning("Rate limited, waiting %d seconds", retry_after)
                 await asyncio.sleep(retry_after)
@@ -210,6 +218,8 @@ class BrevilleApiClient:
         self,
         serial: str,
         payload: dict[str, Any],
+        *,
+        before_send: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """
         Set coffee parameters on an appliance.
@@ -222,7 +232,7 @@ class BrevilleApiClient:
             Response JSON
         """
         path = f"{APPLIANCE_API_BASE}/appliances/{serial}/set-coffeeParams"
-        return await self.request("POST", path, json=payload)
+        return await self.request("POST", path, json=payload, before_send=before_send)
 
     async def wake(self, serial: str) -> dict[str, Any]:
         """
