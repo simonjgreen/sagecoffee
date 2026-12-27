@@ -6,6 +6,11 @@ from contextlib import aclosing
 from typing import Any
 
 from sagecoffee.auth import AuthClient
+from sagecoffee.capabilities import (
+    RemoteWakeDisabledError,
+    ReportUnavailableError,
+    remote_wake_permission,
+)
 from sagecoffee.http_api import DEFAULT_APP, BrevilleApiClient
 from sagecoffee.logging import get_logger
 from sagecoffee.models import Appliance, DeviceState, TokenSet
@@ -376,19 +381,33 @@ class SageCoffeeClient:
 
     # REST API methods
 
+    async def _command_report(self, appliance: Appliance) -> DeviceState:
+        """Read this connection's report or take an isolated one-shot snapshot."""
+        serial = appliance.serial_number
+        ws = self._ws_client
+        try:
+            async with asyncio.timeout(SCHEDULE_REPORT_TIMEOUT):
+                if ws and ws.is_listening:
+                    if not ws.is_connected:
+                        raise ReportUnavailableError
+                    return await ws.wait_for_state(serial, generation=ws.connection_generation)
+                async with BrevilleWsClient(
+                    self._token_manager.get_id_token, ssl_context=self._ssl_context
+                ) as snapshot:
+                    await snapshot.add_appliance(serial, self._app, appliance.model)
+                    async with aclosing(snapshot.listen_states(auto_reconnect=False)) as states:
+                        async for state in states:
+                            if state.serial_number == serial:
+                                return state
+        except StreamAuthenticationError:
+            raise
+        except Exception as err:
+            raise ReportUnavailableError from err
+        raise ReportUnavailableError
+
     async def wake(self, serial: str | None = None) -> dict[str, Any]:
-        """
-        Wake up an appliance.
-
-        Args:
-            serial: Appliance serial (auto-selects if only one appliance)
-
-        Returns:
-            API response
-        """
-        appliance = await self.get_appliance(serial)
-        api = self._get_api_client()
-        return await api.wake(appliance.serial_number)
+        """Request power-on only when a current report permits it."""
+        return await self.set_state("ready", serial)
 
     async def sleep(self, serial: str | None = None) -> dict[str, Any]:
         """
@@ -415,9 +434,7 @@ class SageCoffeeClient:
         Returns:
             API response
         """
-        appliance = await self.get_appliance(serial)
-        api = self._get_api_client()
-        return await api.set_coffee_params(appliance.serial_number, {"state": state})
+        return await self.set_coffee_params({"state": state}, serial)
 
     async def set_coffee_params(
         self,
@@ -435,6 +452,14 @@ class SageCoffeeClient:
             API response
         """
         appliance = await self.get_appliance(serial)
+        if params.get("state") == "ready":
+            state = await self._command_report(appliance)
+            if state.serial_number != appliance.serial_number:
+                raise ReportUnavailableError
+            if remote_wake_permission(state.reported) is False:
+                raise RemoteWakeDisabledError
+            if state.reported_state not in ("asleep", "warming", "ready"):
+                raise ReportUnavailableError
         api = self._get_api_client()
         return await api.set_coffee_params(appliance.serial_number, params)
 
@@ -466,7 +491,9 @@ class SageCoffeeClient:
         api = self._get_api_client()
         return await api.set_appliance_name(appliance.serial_number, name)
 
-    async def set_work_light_brightness(self, brightness: int, serial: str | None = None) -> dict[str, Any]:
+    async def set_work_light_brightness(
+        self, brightness: int, serial: str | None = None
+    ) -> dict[str, Any]:
         """Set the work light (cup warmer) brightness (0-100)."""
         appliance = await self.get_appliance(serial)
         api = self._get_api_client()

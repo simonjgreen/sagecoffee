@@ -84,6 +84,7 @@ class BrevilleWsClient:
         self._ssl_context = ssl_context
         self._on_connection_change = on_connection_change
         self._connected: bool | None = None
+        self.connection_generation = 0
         self._load_subscriptions: SubscriptionLoader | None = None
         self._rejected = False
         self._stop = asyncio.Event()
@@ -113,6 +114,8 @@ class BrevilleWsClient:
         if self._connected == connected:
             return
         self._connected = connected
+        self.connection_generation += 1
+        self._state_updated.set()
         self._current_serials.clear()
         if self._on_connection_change:
             try:
@@ -131,9 +134,13 @@ class BrevilleWsClient:
         """Whether a consumer is reading reports, including during recovery."""
         return self._running
 
-    async def wait_for_state(self, serial: str, after: DeviceState | None = None) -> DeviceState:
+    async def wait_for_state(
+        self, serial: str, after: DeviceState | None = None, *, generation: int | None = None
+    ) -> DeviceState:
         """Wait for a report from the current connection without a second reader."""
         while True:
+            if generation is not None and generation != self.connection_generation:
+                raise ConnectionError("State stream changed")
             if self.is_connected and serial in self._current_serials:
                 state = self._state_cache[serial]
                 if state is not after:
@@ -290,6 +297,16 @@ class BrevilleWsClient:
                     return
                 state = DeviceState.from_state_report(report)
                 self._rejected = False
+
+                previous = self._state_cache.get(report.serial_number)
+                if (
+                    report.serial_number in self._current_serials
+                    and previous is not None
+                    and previous.version is not None
+                    and state.version is not None
+                    and state.version < previous.version
+                ):
+                    return
 
                 # Update cache
                 self._state_cache[report.serial_number] = state
