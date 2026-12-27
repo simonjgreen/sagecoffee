@@ -232,3 +232,74 @@ def test_cli_disables_one_schedule(monkeypatch):
     assert result.exit_code == 0, result.output
     client.disable_wake_schedule.assert_awaited_once_with("XYZ", cron=DAILY)
     client.set_wake_schedule.assert_not_called()
+
+
+def awake(entries, phase="ready", pending=None):
+    msg = report(entries)
+    msg["data"]["reported"]["state"] = phase
+    if pending:
+        msg["data"]["desired"] = pending
+    return msg
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        awake([WEEKDAY]),
+        awake([WEEKDAY, WEEKDAY]),
+        awake([WEEKEND, WEEKEND]),
+        awake([WEEKDAY, WEEKEND], "asleep"),
+        awake([WEEKDAY, WEEKEND], pending={"cfg.default": {"wake_schedule": []}}),
+        awake([WEEKDAY, {}]),
+        awake("none"),
+        awake(None),
+    ],
+)
+async def test_remove_refuses_unreliable_or_final(client, monkeypatch, msg):
+    socket = MockWebSocket([msg])
+    monkeypatch.setattr("sagecoffee.ws_client.websockets.connect", AsyncMock(return_value=socket))
+    with pytest.raises(ValueError):
+        await client.remove_wake_schedule("0 7 * * 1-5")
+    client._get_api_client().set_coffee_params.assert_not_called()
+
+
+async def test_remove_verifies_full_schedule(client, monkeypatch):
+    keep = {"cron": "0 7 * * 6,7", "on": False, "label": "app"}
+    before = awake([WEEKDAY, keep, WEEKEND])
+    after = awake([keep, WEEKEND])
+    for msg in (before, after):
+        msg["data"]["desired"] = {
+            "REQUEST": "None",
+            "REQUESTID": "test",
+            "PACKAGE_VERSION": "2.13.11",
+        }
+    socket = MockWebSocket([before, before, after])
+    monkeypatch.setattr("sagecoffee.ws_client.websockets.connect", AsyncMock(return_value=socket))
+    await client.remove_wake_schedule("0 7 * * 1,2,3,4,5")
+    client._get_api_client().set_coffee_params.assert_awaited_once_with(
+        "ABC", {"cfg": {"wake_schedule": [keep, WEEKEND]}}
+    )
+    assert socket._closed
+
+
+async def test_unconfirmed_removal_stops_next_write(client, monkeypatch):
+    before = awake([WEEKDAY, WEEKEND])
+    monkeypatch.setattr(
+        "sagecoffee.ws_client.websockets.connect",
+        AsyncMock(side_effect=[MockWebSocket([before, before]), MockWebSocket([before])]),
+    )
+    with pytest.raises(TimeoutError):
+        await client.remove_wake_schedule(WEEKDAY["cron"])
+    with pytest.raises(ValueError):
+        await client.remove_wake_schedule(WEEKEND["cron"])
+    assert client._get_api_client().set_coffee_params.await_count == 1
+
+
+async def test_changed_schedule_while_deleting(client, monkeypatch):
+    before = awake([WEEKDAY, WEEKEND])
+    changed = awake([WEEKDAY, WEEKEND, {"cron": DAILY, "on": True}])
+    socket = MockWebSocket([before, changed])
+    monkeypatch.setattr("sagecoffee.ws_client.websockets.connect", AsyncMock(return_value=socket))
+    with pytest.raises(ValueError, match="changed"):
+        await client.remove_wake_schedule(WEEKDAY["cron"])
+    assert client._get_api_client().set_coffee_params.await_count == 1

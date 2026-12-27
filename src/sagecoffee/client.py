@@ -7,6 +7,7 @@ from typing import Any
 
 from sagecoffee.auth import AuthClient
 from sagecoffee.capabilities import (
+    pending_change,
     RemoteWakeDisabledError,
     ReportUnavailableError,
     remote_wake_permission,
@@ -14,7 +15,7 @@ from sagecoffee.capabilities import (
 from sagecoffee.http_api import DEFAULT_APP, BrevilleApiClient
 from sagecoffee.logging import get_logger
 from sagecoffee.models import Appliance, DeviceState, TokenSet
-from sagecoffee.schedules import Schedule, edit_schedule
+from sagecoffee.schedules import Schedule, edit_schedule, remove_one
 from sagecoffee.store import ConfigStore
 from sagecoffee.ws_client import BrevilleWsClient, StreamAuthenticationError
 
@@ -559,6 +560,55 @@ class SageCoffeeClient:
             except Exception:
                 self._superseded_schedules.pop(serial, None)
                 raise
+
+    async def remove_wake_schedule(self, cron: str, serial: str | None = None) -> None:
+        """Remove one entry and verify the full replacement on a new subscription."""
+        appliance = await self.get_appliance(serial)
+        serial = appliance.serial_number
+        async with self._schedule_locks.setdefault(serial, asyncio.Lock()):
+            async with BrevilleWsClient(
+                self._token_manager.get_id_token, ssl_context=self._ssl_context
+            ) as ws:
+                await ws.add_appliance(serial, self._app, appliance.model)
+                async with aclosing(ws.listen_states(auto_reconnect=False)) as states:
+                    sent = False
+                    try:
+                        async with asyncio.timeout(SCHEDULE_REPORT_TIMEOUT):
+                            async for state in states:
+                                if state.serial_number != serial:
+                                    continue
+                                entries = state.wake_schedule
+                                if not sent:
+                                    if state.reported_state not in ("ready", "warming"):
+                                        raise ValueError(
+                                            "The machine must be awake to remove a schedule"
+                                        )
+                                    if pending_change(
+                                        state.desired
+                                    ) or entries == self._superseded_schedules.get(serial):
+                                        raise ValueError(
+                                            "A previous change is pending. Check the app first"
+                                        )
+                                    original = entries
+                                    updated = remove_one(original, cron)
+                                    self._superseded_schedules[serial] = original
+                                    sent = True
+                                    await self._get_api_client().set_wake_schedules(serial, updated)
+                                    continue
+                                if entries == original or pending_change(state.desired):
+                                    continue
+                                if entries != updated:
+                                    raise ValueError(
+                                        "The schedule changed during removal. Check the app"
+                                    )
+                                if not self._ws_client or not self._ws_client.is_listening:
+                                    self._superseded_schedules.pop(serial, None)
+                                return
+                    except TimeoutError:
+                        pass
+                    raise TimeoutError(
+                        "Schedule removal unconfirmed. Check the app before editing again"
+                    )
 
     async def set_wake_schedule(
         self,

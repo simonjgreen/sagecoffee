@@ -28,3 +28,10 @@ def remote_wake_permission(reported: dict[str, Any]) -> bool | None:
     if not isinstance(value, bool):
         raise ReportUnavailableError
     return value
+
+
+def pending_change(desired: dict[str, Any]) -> bool:
+    """Ignore only idle firmware metadata present even when no write is pending."""
+    return bool(desired.keys() - {"REQUEST", "REQUESTID", "PACKAGE_VERSION"}) or desired.get(
+        "REQUEST"
+    ) not in (None, "None")

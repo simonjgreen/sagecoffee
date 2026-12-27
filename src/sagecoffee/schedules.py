@@ -48,3 +48,23 @@ def edit_schedule(existing: Schedule, cron: str | None, enabled: bool, *, append
     if append and not matched:
         updated.append({"cron": cron, "on": enabled})
     return updated
+
+
+def remove_one(existing: Schedule, cron: str) -> Schedule:
+    """Only an unambiguous, complete schedule is safe to rewrite."""
+    target = _cron_key(cron)
+    if not (
+        target[2:4] == ("*", "*")
+        and re.fullmatch("[1-7](,[1-7])*", target[4])
+        and target[0].isdecimal()
+        and target[1].isdecimal()
+        and int(target[0]) < 60
+        and int(target[1]) < 24
+    ):
+        raise ValueError("Invalid schedule target")
+    kept = [dict(item) for item in validate_schedule(existing) if _cron_key(item["cron"]) != target]
+    if len(existing) - len(kept) != 1:
+        raise ValueError("Select exactly one existing time and day combination")
+    if not kept:
+        raise ValueError("Disable the last schedule or remove it in the vendor app")
+    return kept
