@@ -22,6 +22,7 @@ from sagecoffee.ws_client import BrevilleWsClient, StreamAuthenticationError
 logger = get_logger("client")
 
 SCHEDULE_REPORT_TIMEOUT = 15.0
+REMOVAL_CONFIRM_TIMEOUT = 90.0
 
 
 class TokenManager:
@@ -591,7 +592,7 @@ class SageCoffeeClient:
         serial = state.serial_number
         if state.reported_state not in ("ready", "warming"):
             raise ValueError("The machine must be awake to remove a schedule")
-        if pending_change(state.raw_data.get("desired", {})):
+        if any(pending_change(state.raw_data.get(k, {})) for k in ("desired", "delta")):
             raise ValueError("A previous change is pending. Check the app first")
         stream = self._ws_client
         if not stream or not stream.is_listening:
@@ -601,7 +602,7 @@ class SageCoffeeClient:
             not stream.is_connected
             or live is None
             or live.reported_state not in ("ready", "warming")
-            or pending_change(live.raw_data.get("desired", {}))
+            or any(pending_change(live.raw_data.get(k, {})) for k in ("desired", "delta"))
             or live.wake_schedule != state.wake_schedule
             or (
                 live.version is not None and (state.version is None or live.version > state.version)
@@ -645,31 +646,63 @@ class SageCoffeeClient:
                         await self._get_api_client().set_coffee_params(
                             serial, {"cfg": {"wake_schedule": updated}}, before_send=authorize
                         )
-                        async for state in states:
-                            if state.serial_number != serial or pending_change(
-                                state.raw_data.get("desired", {})
-                            ):
-                                continue
-                            if snapshot.version is not None and (
-                                state.version is None or state.version <= snapshot.version
-                            ):
-                                continue
-                            entries = state.wake_schedule
-                            if entries == original:
-                                continue
-                            if entries != updated:
-                                raise ValueError(
-                                    "The schedule changed during removal. Check the app"
-                                )
-                            self._pending_removals.pop(serial, None)
-                            if not self._ws_client or not self._ws_client.is_listening:
-                                self._superseded_schedules.pop(serial, None)
-                            return
-                except TimeoutError:
-                    pass
-                raise TimeoutError(
-                    "Schedule removal unconfirmed. Check the app before editing again"
-                )
+                    # The appliance can apply a change before the cloud clears
+                    # desired. Give confirmation its own budget after the only POST.
+                    async with asyncio.timeout(REMOVAL_CONFIRM_TIMEOUT):
+                        await self._confirm_removal(appliance, states, snapshot, updated)
+                except TimeoutError as err:
+                    raise TimeoutError(
+                        "Schedule removal unconfirmed. Check the app before editing again"
+                    ) from err
+                self._pending_removals.pop(serial, None)
+                if not self._ws_client or not self._ws_client.is_listening:
+                    self._superseded_schedules.pop(serial, None)
+
+    async def _confirm_removal(
+        self,
+        appliance: Appliance,
+        states: AsyncGenerator[DeviceState, None],
+        snapshot: DeviceState,
+        updated: Schedule,
+    ) -> None:
+        """Wait for a clean, newer report. Recheck a quiet stream without writing."""
+        serial = snapshot.serial_number
+        original = snapshot.wake_schedule
+        newest = snapshot.version
+
+        async def confirmed(reports: AsyncGenerator[DeviceState, None]) -> bool:
+            nonlocal newest
+            async for state in reports:
+                if state.serial_number != serial:
+                    continue
+                if newest is not None and (state.version is None or state.version <= newest):
+                    continue
+                newest = state.version
+                if any(pending_change(state.raw_data.get(key, {})) for key in ("desired", "delta")):
+                    continue
+                entries = state.wake_schedule
+                if entries == original:
+                    continue
+                if entries != updated:
+                    raise ValueError("The schedule changed during removal. Check the app")
+                return True
+            return False
+
+        try:
+            async with asyncio.timeout(SCHEDULE_REPORT_TIMEOUT):
+                if await confirmed(states):
+                    return
+        except TimeoutError:
+            # A fresh subscription supplies the current state even if no more
+            # events arrive. Keep the version watermark across subscriptions.
+            async with BrevilleWsClient(
+                self._token_manager.get_id_token, ssl_context=self._ssl_context
+            ) as verify:
+                await verify.add_appliance(serial, self._app, appliance.model)
+                async with aclosing(verify.listen_states(auto_reconnect=False)) as reports:
+                    if await confirmed(reports):
+                        return
+        raise TimeoutError
 
     async def set_wake_schedule(
         self,

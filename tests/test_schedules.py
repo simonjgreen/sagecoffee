@@ -350,3 +350,80 @@ async def test_conflicting_confirmation_does_not_authorize_more_deletes(client, 
     with pytest.raises(ValueError):
         await client.remove_wake_schedule(WEEKEND["cron"])
     assert client._get_api_client().set_coffee_params.await_count == 1
+
+
+class QuietSocket(MockWebSocket):
+    """A live subscription that stops sending updates after the first reports."""
+
+    async def __anext__(self):
+        try:
+            return await super().__anext__()
+        except StopAsyncIteration:
+            await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("result", ["clear", "pending", "delta", "stale", "conflict", "silent"])
+async def test_recheck_delayed_removal_once_without_reposting(client, monkeypatch, result):
+    # The Oracle can report the right list while desired still contains the edit.
+    before = [WEEKDAY, WEEKEND, {"cron": DAILY, "on": False}]
+    after = before[:2]
+    pending = {"cfg": {"default": {"wake_schedule": after}}}
+    first = QuietSocket(
+        [
+            dict(awake(before), version=10),
+            dict(awake(before, pending=pending), version=11),
+            dict(awake(after, pending=pending), version=12),
+        ]
+    )
+    msg = awake([WEEKEND] if result == "conflict" else after)
+    msg["version"] = 11 if result == "stale" else 13
+    if result in ("pending", "delta"):
+        msg["data"]["desired" if result == "pending" else "delta"] = pending
+    second = QuietSocket([msg] if result != "silent" else [])
+    connect = AsyncMock(side_effect=[first, second])
+    monkeypatch.setattr("sagecoffee.ws_client.websockets.connect", connect)
+    monkeypatch.setattr("sagecoffee.client.SCHEDULE_REPORT_TIMEOUT", 0.04)
+    monkeypatch.setattr("sagecoffee.client.REMOVAL_CONFIRM_TIMEOUT", 0.18)
+    if result == "clear":
+        await client.remove_wake_schedule(DAILY)
+        assert "ABC" not in client._pending_removals
+    else:
+        with pytest.raises(ValueError if result == "conflict" else TimeoutError):
+            await client.remove_wake_schedule(DAILY)
+        assert client._pending_removals["ABC"] == after
+    assert connect.await_count == 2
+    assert first._closed and second._closed
+    client._get_api_client().set_coffee_params.assert_awaited_once_with(
+        "ABC", {"cfg": {"wake_schedule": after}}, before_send=ANY
+    )
+
+
+async def test_remove_refuses_pending_delta(client, monkeypatch):
+    msg = awake([WEEKDAY, WEEKEND])
+    msg["data"]["delta"] = {"cfg": {"default": {"wake_schedule": [WEEKDAY]}}}
+    socket = MockWebSocket([msg])
+    monkeypatch.setattr("sagecoffee.ws_client.websockets.connect", AsyncMock(return_value=socket))
+    with pytest.raises(ValueError, match="pending"):
+        await client.remove_wake_schedule(WEEKDAY["cron"])
+    client._get_api_client().set_coffee_params.assert_not_called()
+
+
+async def test_cancel_during_confirmation_never_reposts(client, monkeypatch):
+    sent = asyncio.Event()
+    socket = QuietSocket([awake([WEEKDAY, WEEKEND])])
+    connect = AsyncMock(return_value=socket)
+    monkeypatch.setattr("sagecoffee.ws_client.websockets.connect", connect)
+    post = client._get_api_client().set_coffee_params
+
+    def send(*args, before_send):
+        before_send()
+        sent.set()
+
+    post.side_effect = send
+    task = asyncio.create_task(client.remove_wake_schedule(WEEKDAY["cron"]))
+    await asyncio.wait_for(sent.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert socket._closed and connect.await_count == 1
+    assert post.await_count == 1 and client._pending_removals["ABC"] == [WEEKEND]

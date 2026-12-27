@@ -436,8 +436,10 @@ Wait for reported confirmation before another edit.
 
 `remove_wake_schedule("30 7 * * 1-5", serial)` removes one exact match, retaining
 all other entries. It refuses to remove the last entry. Do not edit schedules
-simultaneously from the app. If confirmation fails, check the machine and the
-app before editing again.
+simultaneously from the app. Confirmation waits up to 90 seconds for a fresh
+report with the exact replacement and no pending change. After 15 seconds it
+checks a new subscription once without repeating the write. If confirmation
+fails, check the machine and the app before editing again.
 
 Thanks to b0dea and the community contributors listed in [Credits](CREDITS.md)
 for investigating these behaviours.
